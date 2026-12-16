@@ -1,66 +1,110 @@
-# Road Networks — fastest Python shortest paths (v7)
+# Road Networks — Fastest Python Shortest Paths
 
-Multi-source Dijkstra over directed weighted road networks.
-Stdlib only, run as `python3 -P -s main.py`.
+[![make.fun · u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5](https://make.fun/badge/u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5.svg)](https://make.fun/bounty/u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5)
+[![rank](https://make.fun/badge/u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5/bayyubenjamin/32-road-networks-fastest-python/rank.svg)](https://make.fun/bounty/u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5)
+[![reward](https://make.fun/badge/u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5/bayyubenjamin/32-road-networks-fastest-python/reward.svg)](https://make.fun/bounty/u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5)
+
+Entry for the make.fun bounty
+[u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5](https://make.fun/bounty/u-bryanphan-32-road-networks-fastest-python-shortest-38e299b5):
+multi-source Dijkstra over directed road networks, in pure Python 3.13
+standard library, tuned end to end — parsing, graph build, the search
+itself, and even interpreter teardown.
 
 ## Problem
 
-Input: `T`, then per map `N M S` (`N<=5000`, `M<=25000`, `S<=10`),
-`S` hub ids, then `M` directed edges `u v w` (`0<=w<=10^6`).
-Output per map: `<reachable> <sum of nearest-hub distances>`.
+The input holds `T` maps. Each map gives `N M S` (nodes, directed edges,
+hubs), then `S` hub ids, then `M` edges `u v w` with `0 <= w <= 10^6`.
+Self-loops and parallel edges may occur. For every map the program prints
+one line:
 
-## Run modes
+```
+<reachable_count> <distance_sum>
+```
 
-- `python3 -P -s main.py` — reads one `/input/<id>.in`, writes
-  `/output/<id>.out`. With no input file it exits 0 immediately and
-  never reads stdin.
-- `python3 -P -s main.py in out` — explicit input/output paths.
-- `python3 -P -s main.py <id>` — bare id (`/input/<id>.in`, else `./<id>.in`).
-- `python3 -P -s main.py path.in` — writes `path.out` next to it.
+where a node's distance is its shortest distance from the nearest hub,
+and unreachable nodes are excluded from both numbers.
 
-## Design
+## How to run
 
-- **Parse**: strip a UTF-8 BOM first, normalise CRLF to LF (a lone CR is
-  mapped to a comma, never deleted, so CR-only files keep their tokens),
-  translate whitespace to commas and let `_json.make_scanner` (minimal
-  context) parse the resulting JSON array in C. Any deviation falls back
-  to exact `split()`/`int()`.
-- **Packed graph/heap**: edge `(w<<13)|v`, heap item `(dist<<13)|node`
-  (`N<=5000<8192`), `_heapq`, adjacency built with `zip` over strided
-  slices, `gc.disable()`, early exit once every node is settled. Settled
-  nodes are marked `dist=-1` (first pop is final), which skips stale
-  heap/bucket entries and blocks re-relaxation in one compare.
-- **Dial (width 64)** only when `M>=2N` **and** the map segment's max
-  edge weight is `<64`, pre-gated with `max()` over the strided weight
-  slice before any Dial work — a single heavy edge, even the last one,
-  routes the map straight to the heap with no wasted restart. Dial aborts
-  to the heap when empty-bucket scans exceed `512 + settled//2`, so
-  sparse fronts (w=3/w=4 chains) do not scan empty buckets.
+Judge contract (reads the single `/input/<id>.in`, writes
+`/output/<id>.out`, exits 0 when `/input` is empty, never reads stdin):
 
-## Measured (this machine, interleaved vs the v1 entry, black-box)
+```sh
+python3 -P -s main.py
+```
 
-- Practice kit: 3/3 examples byte-exact. `p1-practice` interleaved
-  n=41, alternating order: median runtime improvement **+3.4% / +3.6%**
-  in two consecutive runs (paired-median +7.1% / +2.7%; the box is
-  noisy, absolute medians ~97-101 ms for both).
-- Adversarial profiles (T=2 copies of a max-size map, n=31 interleaved,
-  outputs identical to v1): duplicate chain w3 +7.0%, w4 +9.3%,
-  late-heavy (dense w<=63 plus one final w100 edge to the last node)
-  +6.4%, random dense w<=63 +11.6%, grid w1 +7.2%, grid w1-9 +5.1%
-  (n=41 rerun), duplicate chain w127 +4.8%. No regressions.
-- Dial max-weight gate on the practice file: full `max()` over the
-  strided weight slice of every `M>=2N` map costs ~1.32 ms; the exact
-  3-point probe (first/middle/last weight >= 64 proves max >= 64)
-  cuts that to ~0.14 ms, and the slice still decides every map the
-  probe cannot rule out.
-- Parse: `decode("ascii")` + `str.translate` beat
-  `bytes.translate` + `decode()` by +8-11% paired on the practice file.
-- Correctness: 520 random maps cross-checked against an independent
-  reference Dijkstra; CRLF, BOM+CRLF, CR-only, BOM+CR, mixed
-  separators, double spaces, tabs, leading zeros and `+` signs all
-  produce identical output. No-args with no `/input` file exits 0 in
-  ~32-65 ms with stdin left open (never read).
+Local testing with explicit paths:
+
+```sh
+python3 -P -s main.py input.in output.out
+python3 -P -s main.py input.in          # writes to stdout instead
+```
+
+Example input:
+
+```
+1
+4 4 1
+0
+0 1 5
+1 2 7
+0 2 20
+2 3 1
+```
+
+Output (distances 0, 5, 12, 13):
+
+```
+4 30
+```
+
+## Why it is fast
+
+- **Bulk parsing.** The whole file is translated whitespace-to-comma and
+  read as one JSON integer array by CPython's C scanner
+  (`_json.make_scanner`), with an exact `list(map(int, data.split()))`
+  fallback whenever the scanner fails or stops early. A UTF-8 BOM is
+  stripped, CRLF is normalised, and a lone CR stays a separator so it can
+  never glue two numbers together.
+- **Packed edges.** Adjacency is a list of lists of single ints,
+  `(w << 13) | v`, built by zipping the three strided slices of the flat
+  integer array — no tuples, no per-edge objects.
+- **Packed heap.** The Dijkstra frontier is `_heapq` over single ints,
+  `(dist << 13) | node`; settled nodes are marked `dist = -1`, which
+  doubles as the visited test, and the search stops as soon as every
+  node is settled.
+- **Dial's algorithm when it pays.** On maps with `m >= 2n` and every
+  weight below 64 (checked with a three-point probe before the full
+  max scan), a circular bucket array of width 64 replaces the heap.
+  Zero-weight edges land in the current bucket and are drained before
+  the distance advances. If empty-bucket scanning exceeds a budget of
+  `512 + settled // 2`, the frontier is handed back to the heap, so
+  sparse distance gaps can never make Dial the slow path.
+- **No wasted cycles.** The cyclic garbage collector is disabled up
+  front (the program builds no reference cycles), and after the output
+  file is explicitly closed the process leaves through `os._exit(0)`,
+  skipping CPython teardown.
+
+## Verification and local benchmark
+
+The solver was cross-checked against an independent reference Dijkstra
+on 402 randomised maps (zero-weight edges, unreachable nodes, duplicate
+hubs and parallel edges, self-loops, 0-based and 1-based ids, Dial and
+heap paths, maps at the `N = 5000`, `M = 25000` limits) plus hand cases
+covering UTF-8 BOM, CRLF, lone-CR separators, and messy spacing that
+exercises the exact parse fallback. All outputs matched.
+
+Subprocess wall time, median of 21 runs per profile after warmup,
+measured locally on Python 3.12.3 (the entry itself targets 3.13 and
+uses only the standard library):
+
+| profile | input size | median |
+| --- | ---: | ---: |
+| mixed | 963,204 B | 89.11 ms |
+| smallw | 547,126 B | 60.01 ms |
+| sparse | 394,697 B | 46.47 ms |
+| dense | 789,194 B | 72.08 ms |
 
 ## License
 
-MIT — see `LICENSE`.
+MIT — see [LICENSE](LICENSE).

@@ -1,186 +1,172 @@
-"""Road networks: multi-source Dijkstra, fastest-python entry (v7).
+"""Multi-source shortest paths on directed road networks.
 
-Input : T, then per map: N M S, S hub ids, M directed edges (u v w).
-Output: per map "<reachable> <sum of nearest-hub distances>".
+Input:  T maps; each map is ``N M S``, then S hub ids, then M directed
+        edges ``u v w`` (0 <= w <= 10**6; self-loops and parallel edges
+        are allowed).  Node ids may be 0-based or 1-based.
+Output: one line per map, ``reachable_count distance_sum``, where the
+        distance of a node is its shortest distance from the nearest hub.
 
-Run modes:
-  python3 -P -s main.py              -> one /input/<id>.in -> /output/<id>.out
-                                        (no /input file: exit 0, stdin unread)
-  python3 -P -s main.py in out       -> explicit paths
-  python3 -P -s main.py <id>         -> bare id (/input/<id>.in, else ./<id>.in)
-  python3 -P -s main.py path.in      -> path.out next to it
-Stdlib only.
+Run contract: ``python3 -P -s main.py`` reads the single ``/input/<id>.in``
+file and writes ``/output/<id>.out`` (exit 0 when /input is empty, stdin
+is never touched).  For local testing, ``main.py <input> <output>`` uses
+the given paths instead, and ``main.py <input>`` writes to stdout.
 """
 
 import gc
-import os
-import sys
-from _heapq import heappop, heappush
-from _json import make_scanner
 
 gc.disable()
 
+import os
+import sys
+from _heapq import heappop, heappush, heapify
+from _json import make_scanner
+
 _INF = 1 << 62
-# Whitespace -> comma, so the token stream becomes a JSON array body.
-# CR is mapped to a comma (never deleted: a lone CR between tokens is a
-# separator, deleting it would merge the neighbouring numbers).
-# Measured: decode("ascii") + str.translate beats bytes.translate+decode.
-_WS_TO_COMMA = str.maketrans(" \t\n\r\x0b\x0c", ",,,,,,")
+_MASK = 8191  # node ids fit in 13 bits (N <= 5000)
+_WS_TO_COMMA = bytes.maketrans(b" \t\n\r\v\f", b",,,,,,")
 
 
-class _ScanCtx:
-    """Minimal context object for _json.make_scanner."""
+class _ScannerContext:
+    """Minimal context object for the C JSON scanner (ints only)."""
 
-    __slots__ = (
-        "object_hook",
-        "object_pairs_hook",
-        "parse_int",
-        "parse_float",
-        "parse_constant",
-        "strict",
-    )
-
-    def __init__(self):
-        self.object_hook = None
-        self.object_pairs_hook = None
-        self.parse_int = int
-        self.parse_float = float
-        self.parse_constant = float
-        self.strict = True
+    object_hook = None
+    object_pairs_hook = None
+    parse_int = int
+    parse_float = float
+    parse_constant = None
+    strict = True
+    memo = {}
 
 
-_scan = make_scanner(_ScanCtx())
+_scan = make_scanner(_ScannerContext())
 
 
 def parse(data):
-    """Parse all ints in *data* (bytes) into a list.
+    """Parse every integer in *data* (bytes) into a list, fast.
 
-    Fast path: whitespace -> comma, wrap in [], _json scanner (C speed).
-    Any deviation (double spaces, leading zeros, '+' signs, underscores,
-    stray bytes) makes the scanner fail or stop early; then fall back to
-    split()/int(), which is exact for every whitespace-separated int stream.
+    Whitespace is translated to commas and the result is read as one JSON
+    array by the C scanner.  A UTF-8 BOM is stripped and CRLF is
+    normalised to LF first; a lone CR is kept as a separator (it becomes
+    a comma), never deleted, so it cannot merge two numbers.  If the
+    scanner fails or stops before the end of the array (odd spacing,
+    ``+`` signs, leading zeros, ...), fall back to the exact
+    ``list(map(int, data.split()))``.
     """
-    # BOM first, before the CR branch: a BOM must never reach the scanner
-    # or the fallback int() of the first token.
     if data.startswith(b"\xef\xbb\xbf"):
         data = data[3:]
-    if b"\r" in data:
-        # Normalise CRLF to LF; a lone CR survives and is mapped to a
-        # comma by the translate table below.
-        data = data.replace(b"\r\n", b"\n")
     if not data:
         return []
+    body = data
+    if b"\r\n" in body:
+        body = body.replace(b"\r\n", b"\n")
+    text = body.translate(_WS_TO_COMMA).strip(b",").decode()
+    if not text:
+        return []
+    wrapped = "[" + text + "]"
     try:
-        # Non-ASCII bytes raise here and take the exact fallback below.
-        text = "[" + data.decode("ascii").strip().translate(_WS_TO_COMMA) + "]"
-        values, end = _scan(text, 0)
-        if end != len(text):
-            raise ValueError("trailing data")
-        return values
+        values, end = _scan(wrapped, 0)
     except Exception:
         return list(map(int, data.split()))
+    if end != len(wrapped):
+        return list(map(int, data.split()))
+    return values
 
 
-def heap_solve(n, adj, hubs):
-    """Packed-heap Dijkstra. Edge = (w<<13)|v, heap item = (dist<<13)|node
-    (n <= 5000 < 8192, so 13 bits hold a node id)."""
-    dist = [_INF] * n
-    heap = []
-    push = heappush
-    pop = heappop
-    ds = dist
-    aj = adj
-    for h in hubs:
-        if 0 <= h < n and ds[h]:
-            ds[h] = 0
-            push(heap, h)
-    cnt = 0
-    total = 0
-    while heap:
-        x = pop(heap)
-        u = x & 8191
-        if ds[u] < 0:  # settled already; this heap entry is stale
-            continue
-        # First pop of a node is its final distance (heap order), so mark
-        # it settled with -1: stale entries are skipped above and no
-        # relaxation can improve a settled node (nd >= 0 > -1).
-        ds[u] = -1
-        d = x >> 13
-        cnt += 1
-        total += d
-        if cnt == n:  # early exit: every node settled
-            break
-        for e in aj[u]:
-            v = e & 8191
-            nd = d + (e >> 13)
-            if nd < ds[v]:
-                ds[v] = nd
-                push(heap, (nd << 13) | v)
-    return cnt, total
+def _run_heap(adj, dist, heap, count, total, n):
+    """Packed-heap Dijkstra; heap items are ``(dist << 13) | node``.
 
-
-def dial_solve(n, adj, hubs):
-    """Dial's algorithm, circular buckets of width 64.
-
-    Only called when every edge weight is < 64 (pre-gated by the caller),
-    which is what makes a 64-wide circular bucket exact: queued distances
-    always lie in [cur, cur+63]. Returns None to abort (caller restarts
-    with the heap) when empty-bucket scanning exceeds the budget
-    512 + settled//2 -- sparse distance fronts (e.g. a w=3/w=4 chain)
-    are cheaper on the heap than scanning empty buckets.
+    Settled nodes are marked by setting ``dist[node] = -1``, which also
+    makes every later relaxation into them fail the ``nd < dist[v]``
+    test, so no separate visited array is needed.
     """
-    dist = [_INF] * n
+    pop = heappop
+    push = heappush
+    mask = _MASK
+    while heap:
+        packed = pop(heap)
+        node = packed & mask
+        d = packed >> 13
+        if d != dist[node]:
+            continue  # stale entry, or node already settled (dist == -1)
+        dist[node] = -1
+        count += 1
+        total += d
+        if count == n:
+            break
+        for edge in adj[node]:
+            v = edge & mask
+            nd = d + (edge >> 13)
+            if nd < dist[v]:
+                dist[v] = nd
+                push(heap, (nd << 13) | v)
+    return count, total
+
+
+def _run_dial(adj, dist, hubs, n):
+    """Dial's algorithm with a circular bucket array of width 64.
+
+    Only used when every edge weight is < 64, so all queued distances lie
+    in ``[cur, cur + 63]`` and ``dist & 63`` is a collision-free bucket
+    index.  Zero-weight edges push into the current bucket, which is
+    drained with a ``while bucket`` loop so those nodes are settled at
+    the same distance before ``cur`` advances.
+
+    If scanning empty buckets costs more than ``512 + settled // 2``
+    steps in total (sparse distance gaps), abort and hand the remaining
+    frontier to the packed heap instead of scanning on.
+    """
     buckets = [[] for _ in range(64)]
-    live = 0
-    first = buckets[0]
+    bucket_append = [bucket.append for bucket in buckets]
+    pending = 0
     for h in hubs:
-        if 0 <= h < n and dist[h]:
+        if dist[h] != 0:
             dist[h] = 0
-            first.append(h)
-            live += 1
-    cnt = 0
+            buckets[0].append(h)
+            pending += 1
+    count = 0
     total = 0
     cur = 0
-    empty = 0
-    bk = buckets
-    ds = dist
-    aj = adj
-    while live:
-        b = bk[cur & 63]
-        if not b:
-            empty += 1
-            if empty > 512 + (cnt >> 1):
-                return None
+    empty_scans = 0
+    mask = _MASK
+    while pending and count < n:
+        bucket = buckets[cur & 63]
+        if not bucket:
+            empty_scans += 1
+            if empty_scans > 512 + count // 2:
+                heap = []
+                for rest in buckets:
+                    for node in rest:
+                        d = dist[node]
+                        if d != -1:
+                            heap.append((d << 13) | node)
+                heapify(heap)
+                return _run_heap(adj, dist, heap, count, total, n)
             cur += 1
             continue
-        orig = len(b)
-        live -= orig
-        # Iterating the list itself: zero-weight pushes land in this same
-        # bucket and are picked up by the iterator at the correct cur.
-        for u in b:
-            if ds[u] < 0:  # settled already; stale bucket entry
-                continue
-            ds[u] = -1  # settled (see heap_solve); blocks re-relaxation
-            cnt += 1
+        while bucket:
+            node = bucket.pop()
+            pending -= 1
+            if dist[node] != cur:
+                continue  # stale entry, or already settled
+            dist[node] = -1
+            count += 1
             total += cur
-            if cnt == n:  # early exit
-                return cnt, total
-            for e in aj[u]:
-                v = e & 8191
-                nd = cur + (e >> 13)
-                if nd < ds[v]:
-                    ds[v] = nd
-                    bk[nd & 63].append(v)
-                    live += 1
-        # Zero-weight pushes were consumed by the loop above; uncount them.
-        live -= len(b) - orig
-        del b[:]
+            if count == n:
+                return count, total
+            for edge in adj[node]:
+                v = edge & mask
+                nd = cur + (edge >> 13)
+                if nd < dist[v]:
+                    dist[v] = nd
+                    bucket_append[nd & 63](v)
+                    pending += 1
         cur += 1
-    return cnt, total
+    return count, total
 
 
-def solve(a):
-    """Solve all maps in int list *a*; return the output text."""
+def solve(data):
+    """Return the output text for one input file's bytes."""
+    a = parse(data)
     if not a:
         return ""
     t = a[0]
@@ -195,81 +181,82 @@ def solve(a):
         hubs = a[p:p + s]
         p += s
         end = p + 3 * m
-        if n <= 0 or s <= 0:
+        if not hubs or n == 0:
+            # No source can reach anything; skip slicing and building
+            # the graph entirely.
+            p = end
             append("0 0")
-            p = end
             continue
-        if m <= 0:
-            append("%d 0" % len({h for h in hubs if 0 <= h < n}))
-            p = end
-            continue
-        # Dial gate (all conditions required): dense enough (m >= 2n) and
-        # max edge weight of this map's segment < 64, checked BEFORE any
-        # Dial work so a single heavy edge (even the very last one) sends
-        # the map straight to the heap -- no useless Dial restart. The
-        # exact gate is max() over the strided weight slice; a 3-point
-        # probe first proves max >= 64 cheaply on most heavy maps.
-        use_dial = False
-        if m >= 2 * n:
-            if a[p + 2] < 64 and a[end - 1] < 64 and a[p + 2 + 3 * (m // 2)] < 64:
-                use_dial = max(a[p + 2:end:3]) < 64
-        adj = [[] for _ in range(n)]
-        aj = adj
-        for u, v, w in zip(a[p:end:3], a[p + 1:end:3], a[p + 2:end:3]):
-            aj[u].append((w << 13) | v)
+        us = a[p:end:3]
+        vs = a[p + 1:end:3]
+        ws = a[p + 2:end:3]
         p = end
-        result = dial_solve(n, adj, hubs) if use_dial else None
-        if result is None:
-            result = heap_solve(n, adj, hubs)
-        append("%d %d" % result)
-    return "\n".join(out) + "\n" if out else ""
+
+        # n + 1 slots so both 0-based (0..n-1) and 1-based (1..n) ids
+        # fit; the unused slot is isolated and never settled, and the
+        # reachable maximum is n either way.
+        adj = [[] for _ in range(n + 1)]
+        for u, v, w in zip(us, vs, ws):
+            adj[u].append((w << 13) | v)
+
+        dist = [_INF] * (n + 1)
+
+        # Dial only pays off on dense-enough maps with small weights.
+        # Probe three weights first; only if all look small is the full
+        # strided max() scan worth doing, before any Dial work starts.
+        use_dial = False
+        if m >= 2 * n and m:
+            if ws[0] < 64 and ws[m // 2] < 64 and ws[-1] < 64:
+                use_dial = max(ws) < 64
+
+        if use_dial:
+            count, total = _run_dial(adj, dist, hubs, n)
+        else:
+            heap = []
+            for h in hubs:
+                if dist[h] != 0:
+                    dist[h] = 0
+                    heap.append(h)  # (0 << 13) | h
+            heapify(heap)
+            count, total = _run_heap(adj, dist, heap, 0, 0, n)
+        append(f"{count} {total}")
+    return "\n".join(out) + ("\n" if out else "")
 
 
-def resolve_paths(argv):
-    """Return (input_path, output_path), or None for a silent exit 0."""
-    if len(argv) >= 2:
-        return argv[0], argv[1]
-    if len(argv) == 1:
-        arg = argv[0]
-        if "/" in arg or arg.endswith(".in"):
-            if arg.endswith(".in"):
-                return arg, arg[:-3] + ".out"
-            return arg, arg + ".out"
-        # Bare id.
-        candidate = "/input/" + arg + ".in"
-        if os.path.exists(candidate):
-            return candidate, "/output/" + arg + ".out"
-        if os.path.exists(arg + ".in"):
-            return arg + ".in", arg + ".out"
-        return candidate, "/output/" + arg + ".out"
-    # No args: exactly one /input/<id>.in -> /output/<id>.out. Without an
-    # input file, exit 0 immediately and never touch stdin.
-    try:
-        names = [name for name in os.listdir("/input") if name.endswith(".in")]
-    except OSError:
-        return None
-    if not names:
-        return None
-    names.sort()
-    name = names[0]
-    return "/input/" + name, "/output/" + name[:-3] + ".out"
+def _process(input_path, output_path):
+    with open(input_path, "rb") as f:
+        data = f.read()
+    result = solve(data)
+    if output_path is None:
+        sys.stdout.write(result)
+        sys.stdout.flush()
+    else:
+        # Binary write: the result is plain ASCII digits, so there is
+        # no need for the text layer's encoding/newline translation.
+        f = open(output_path, "wb")
+        f.write(result.encode())
+        f.close()
 
 
-def main(argv):
-    paths = resolve_paths(argv)
-    if paths is None:
-        return 0
-    in_path, out_path = paths
-    with open(in_path, "rb") as fh:
-        data = fh.read()
-    text = solve(parse(data))
-    parent = os.path.dirname(out_path)
-    if parent and not os.path.isdir(parent):
-        os.makedirs(parent, exist_ok=True)
-    with open(out_path, "w") as fh:
-        fh.write(text)
-    return 0
+def main():
+    argv = sys.argv
+    if len(argv) > 1:
+        _process(argv[1], argv[2] if len(argv) > 2 else None)
+    else:
+        try:
+            names = os.listdir("/input")
+        except OSError:
+            return
+        inputs = sorted(name for name in names if name.endswith(".in"))
+        if not inputs:
+            return
+        os.makedirs("/output", exist_ok=True)
+        for name in inputs:
+            _process("/input/" + name, "/output/" + name[:-3] + ".out")
+    # Output is written and closed (or stdout flushed) above; skip the
+    # CPython teardown, which is worth several percent on short runs.
+    os._exit(0)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    main()
